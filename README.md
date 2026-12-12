@@ -4,7 +4,12 @@ Experimental Intel VMX support for Protection Keys for Supervisor-mode pages (PK
 
 ## Scope
 
-The current target is **Ubuntu 24.04, linux-hwe-7.0 7.0.0-44.44~24.04.1, x86-64**. The resulting modules have kernel release `7.0.0-44-generic`. Use the matching distribution headers. A different kernel release requires a port and a separate validation.
+The build selects the patch from the exact x86-64 header release. Other releases require a port and separate validation.
+
+| KVM host kernel | Pinned source | Tested hardware |
+|---|---|---|
+| `7.0.0-44-generic` | Ubuntu linux-hwe-7.0 7.0.0-44.44~24.04.1 | Xeon 6710E, QEMU 8.2.2 |
+| `6.6.144-0606144-generic` | Linux stable 6.6.144, Ubuntu mainline headers | Xeon Gold 5418Y, QEMU 9.2.2 |
 
 * The Intel module parameter `pks` defaults to off. The experimental configuration uses `pks=1 nested=0`, EPT, unrestricted guest mode, native VMCS and hardware support for both PKRS load controls.
 * PKS appears in CPUID leaf 7, subleaf 0, ECX bit 31. KVM validates CR4.PKS and exposes IA32_PKRS (MSR 0x6e1) through the vCPU MSR API. Reserved high bits are rejected.
@@ -20,7 +25,10 @@ Use a build host with the matching headers, GCC 13, binutils, make, kmod, curl, 
 (cd out && sha256sum -c modules.sha256)
 ```
 
-The build verifies both Ubuntu source archives against `SHA256SUMS`, applies the distribution diff and `kvm-pks.patch`, then builds only `kvm.ko` and `kvm-intel.ko`. The tree is temporary. Set `UBUNTU_MIRROR` to another Ubuntu archive base URL or `UBUNTU_SOURCE_CACHE` to an absolute directory containing the two pinned archives. `KDIR` defaults to the running kernel's build directory. The scripts leave installed modules and boot configuration untouched.
+The build checks the source archives, applies the selected patch and builds only `kvm.ko` and `kvm-intel.ko`. It uses a temporary source tree. `KDIR` defaults to the running kernel's build directory. The scripts leave installed modules and boot configuration untouched.
+
+* For 7.0 the build uses `SHA256SUMS`, the Ubuntu distribution diff and `kvm-pks.patch`. Set `UBUNTU_MIRROR` or `UBUNTU_SOURCE_CACHE` for an alternate mirror or a directory containing the two pinned archives.
+* For 6.6 it uses `SHA256SUMS-6.6` and `kvm-pks-6.6.patch`. Set `KERNEL_MIRROR` or `KERNEL_SOURCE_CACHE` to override the kernel.org v6.x archive directory or supply a cached tarball. The port also registers IA32_PKRS in the older VMX passthrough MSR list.
 
 ## Validation
 
@@ -45,7 +53,7 @@ sudo insmod out/kvm-intel.ko nested=0 pks=1
 
 After all test VMs exit, unload the experimental pair and reload the distribution modules with the original settings. Verify their versions, parameters, host PKRS values and the restored KVM capability set. The test runner does not replace host modules.
 
-Tested with a Xeon 6710E, QEMU 8.2.2 and the kernel release above. TCG, the nested negative test and the hardware KVM multiboot test passed. The VMX register encodings and control definitions follow the Intel Software Developer's Manual, Volume 3, sections on protection keys, VM entry, VM exit and VMCS fields.
+Both listed platforms passed the nested negative test and the hardware KVM multiboot test. The TCG model was also tested with QEMU 8.2.2. The VMX register encodings and control definitions follow the Intel Software Developer's Manual, Volume 3, sections on protection keys, VM entry, VM exit and VMCS fields.
 
 ## Two-vCPU Linux guest
 
@@ -64,6 +72,17 @@ The probe leaves key zero available for normal Linux data. It verifies three dis
 The optional `--faults` mode additionally checks that key 1 denies reads and writes and key 3 denies writes. The probe uses Linux exception-table fixups. Stock Ubuntu 6.8 assumes that supervisor protection-key faults cannot occur and warns at `arch/x86/mm/fault.c:1132`. The runner reports that specific warning in this mode. Any other kernel warning, an oops, a missing result or a failed permission check fails the run. Use only a disposable guest for this experiment.
 
 A successful run prints `checks=0x1d` on both CPUs in normal mode or `checks=0x1f` with the additional denial checks, followed by `LINUX_PKS_GUEST_PASS`. This probe runs at CPL0 in Linux. The multiboot test separately exercises CPL2. Neither test changes the guest kernel source.
+
+## Hardware observations
+
+On the Xeon Gold 5418Y with the 6.6 host modules, KVM reported PKS in CPUID and included IA32_PKRS in its MSR index list. The CPL2 multiboot payload passed. A separate Linux guest running Ubuntu 6.8.0-155-generic produced the following results.
+
+| vCPU | CR4 before / during / after | PKRS before / during / after | Normal / denial checks | TSC ticks per write pair, normal run |
+|---|---|---|---|---:|
+| 0 | 0x771ef0 / 0x1771ef0 / 0x771ef0 | 0 / 0x184 / 0 | 0x1d / 0x1f | 373.1 |
+| 1 | 0x771ef0 / 0x1771ef0 / 0x771ef0 | 0 / 0x484 / 0 | 0x1d / 0x1f | 374.1 |
+
+The explicit denial run produced the guest warning described above. Host PKRS matched its pre-test value on all 24 logical CPUs. A separate run using perf stat on the QEMU process counted 1,720 KVM MSR trace events across guest boot and the test, and zero events filtered to `ecx == 0x6e1`. These observations support native PKRS access on this configuration. They do not estimate application-level latency.
 
 ## License
 

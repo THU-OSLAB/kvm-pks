@@ -1,0 +1,258 @@
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -159,6 +159,14 @@
+ 	u64 xfeatures;
+ 
+ 	/*
++	 * VMCS01 only. Reject PKS if the vendor did not enable the complete
++	 * facility, including VM-entry and VM-exit state management.
++	 */
++	best = cpuid_entry2_find(entries, nent, 7, 0);
++	if (best && (best->ecx & BIT(31)) && !kvm_cpu_cap_has(X86_FEATURE_PKS))
++		return -EINVAL;
++
++	/*
+ 	 * The existing code assumes virtual address is 48-bit or 57-bit in the
+ 	 * canonical address checks; exit if it is ever changed.
+ 	 */
+--- a/arch/x86/kvm/cpuid.h
++++ b/arch/x86/kvm/cpuid.h
+@@ -8,6 +8,11 @@
+ #include <asm/processor.h>
+ #include <uapi/asm/kvm_para.h>
+ 
++/* Local to KVM: the distribution kernel does not use supervisor keys. */
++#define X86_FEATURE_PKS		(CPUID_7_ECX * 32 + 31)
++#define X86_CR4_PKS		BIT_ULL(24)
++#define MSR_IA32_PKRS		0x000006e1
++
+ extern u32 kvm_cpu_caps[NR_KVM_CPU_CAPS] __read_mostly;
+ void kvm_set_cpu_caps(void);
+ 
+--- a/arch/x86/kvm/mmu.h
++++ b/arch/x86/kvm/mmu.h
+@@ -234,6 +234,22 @@
+ 		fault |= (pkru_bits != 0);
+ 	}
+ 
++	/* The hardware enforces PKS on EPT-backed accesses. Match it for
++	 * supervisor translations walked by the instruction emulator.
++	 */
++	if (unlikely(kvm_is_cr4_bit_set(vcpu, X86_CR4_PKS)) &&
++	    is_long_mode(vcpu) && !(pte_access & PT_USER_MASK) &&
++	    !(pfec & (PFERR_FETCH_MASK | PFERR_USER_MASK)) && !fault) {
++		u64 pkrs;
++		u32 mask = 1;
++
++		if ((pfec & PFERR_WRITE_MASK) && kvm_is_cr0_bit_set(vcpu, X86_CR0_WP))
++			mask |= 2;
++		if (__kvm_get_msr(vcpu, MSR_IA32_PKRS, &pkrs, true) ||
++		    ((pkrs >> (pte_pkey * 2)) & mask))
++			return PFERR_PRESENT_MASK | PFERR_PK_MASK;
++	}
++
+ 	return -(u32)fault & errcode;
+ }
+ 
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -1462,7 +1462,7 @@
+ 	MSR_CSTAR, MSR_KERNEL_GS_BASE, MSR_SYSCALL_MASK, MSR_LSTAR,
+ #endif
+ 	MSR_IA32_TSC, MSR_IA32_CR_PAT, MSR_VM_HSAVE_PA,
+-	MSR_IA32_FEAT_CTL, MSR_IA32_BNDCFGS, MSR_TSC_AUX,
++	MSR_IA32_FEAT_CTL, MSR_IA32_BNDCFGS, MSR_TSC_AUX, MSR_IA32_PKRS,
+ 	MSR_IA32_SPEC_CTRL, MSR_IA32_TSX_CTRL,
+ 	MSR_IA32_RTIT_CTL, MSR_IA32_RTIT_STATUS, MSR_IA32_RTIT_CR3_MATCH,
+ 	MSR_IA32_RTIT_OUTPUT_BASE, MSR_IA32_RTIT_OUTPUT_MASK,
+@@ -7164,6 +7164,10 @@
+ 	 * some cases.
+ 	 */
+ 	switch (msr_index) {
++	case MSR_IA32_PKRS:
++		if (!kvm_cpu_cap_has(X86_FEATURE_PKS))
++			return;
++		break;
+ 	case MSR_IA32_BNDCFGS:
+ 		if (!kvm_mpx_supported())
+ 			return;
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -517,6 +517,8 @@
+ #define __cr4_reserved_bits(__cpu_has, __c)             \
+ ({                                                      \
+ 	u64 __reserved_bits = CR4_RESERVED_BITS;        \
++	if (__cpu_has(__c, X86_FEATURE_PKS))            \
++		__reserved_bits &= ~X86_CR4_PKS;        \
+                                                         \
+ 	if (!__cpu_has(__c, X86_FEATURE_XSAVE))         \
+ 		__reserved_bits |= X86_CR4_OSXSAVE;     \
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -120,6 +120,10 @@
+ static bool __read_mostly nested = 1;
+ module_param(nested, bool, S_IRUGO);
+ 
++static bool __read_mostly enable_pks;
++module_param_named(pks, enable_pks, bool, 0444);
++MODULE_PARM_DESC(pks, "Expose PKS to ordinary EPT guests with nested=0");
++
+ bool __read_mostly enable_pml = 1;
+ module_param_named(pml, enable_pml, bool, S_IRUGO);
+ 
+@@ -165,6 +169,7 @@
+  * In addition to these x2apic and PT MSRs are handled specially.
+  */
+ static u32 vmx_possible_passthrough_msrs[MAX_POSSIBLE_PASSTHROUGH_MSRS] = {
++	MSR_IA32_PKRS,
+ 	MSR_IA32_SPEC_CTRL,
+ 	MSR_IA32_PRED_CMD,
+ 	MSR_IA32_FLUSH_CMD,
+@@ -1997,6 +2002,11 @@
+ 	u32 index;
+ 
+ 	switch (msr_info->index) {
++	case MSR_IA32_PKRS:
++		if (!guest_cpuid_has(vcpu, X86_FEATURE_PKS))
++			return 1;
++		msr_info->data = vmcs_read64(GUEST_IA32_PKRS);
++		break;
+ #ifdef CONFIG_X86_64
+ 	case MSR_FS_BASE:
+ 		msr_info->data = vmcs_readl(GUEST_FS_BASE);
+@@ -2195,6 +2205,11 @@
+ 	u32 index;
+ 
+ 	switch (msr_index) {
++	case MSR_IA32_PKRS:
++		if (!guest_cpuid_has(vcpu, X86_FEATURE_PKS) || upper_32_bits(data))
++			return 1;
++		vmcs_write64(GUEST_IA32_PKRS, data);
++		break;
+ 	case MSR_EFER:
+ 		ret = kvm_set_msr_common(vcpu, msr_info);
+ 		break;
+@@ -2613,6 +2628,7 @@
+ 		{ VM_ENTRY_LOAD_IA32_EFER,		VM_EXIT_LOAD_IA32_EFER },
+ 		{ VM_ENTRY_LOAD_BNDCFGS,		VM_EXIT_CLEAR_BNDCFGS },
+ 		{ VM_ENTRY_LOAD_IA32_RTIT_CTL,		VM_EXIT_CLEAR_IA32_RTIT_CTL },
++		{ VM_ENTRY_LOAD_PKRS,			VM_EXIT_LOAD_PKRS },
+ 	};
+ 
+ 	memset(vmcs_conf, 0, sizeof(*vmcs_conf));
+@@ -4390,7 +4406,7 @@
+ 
+ static u32 vmx_vmentry_ctrl(void)
+ {
+-	u32 vmentry_ctrl = vmcs_config.vmentry_ctrl;
++	u32 vmentry_ctrl = vmcs_config.vmentry_ctrl & ~VM_ENTRY_LOAD_PKRS;
+ 
+ 	if (vmx_pt_mode_is_system())
+ 		vmentry_ctrl &= ~(VM_ENTRY_PT_CONCEAL_PIP |
+@@ -4410,7 +4426,7 @@
+ 
+ static u32 vmx_vmexit_ctrl(void)
+ {
+-	u32 vmexit_ctrl = vmcs_config.vmexit_ctrl;
++	u32 vmexit_ctrl = vmcs_config.vmexit_ctrl & ~VM_EXIT_LOAD_PKRS;
+ 
+ 	/*
+ 	 * Not used by KVM and never set in vmcs01 or vmcs02, but emulated for
+@@ -4854,6 +4870,8 @@
+ 
+ 	if (!init_event)
+ 		__vmx_vcpu_reset(vcpu);
++	if (kvm_cpu_cap_has(X86_FEATURE_PKS))
++		vmcs_write64(GUEST_IA32_PKRS, 0);
+ 
+ 	vmx->rmode.vm86_active = 0;
+ 	vmx->spec_ctrl = 0;
+@@ -7420,6 +7438,16 @@
+ 
+ 	kvm_wait_lapic_expire(vcpu);
+ 
++	/* Sample the current CPU, including after vCPU migration. VM exit
++	 * saves guest PKRS and restores this host value before any host C.
++	 */
++	if (guest_cpuid_has(vcpu, X86_FEATURE_PKS)) {
++		u64 host_pkrs;
++
++		rdmsrl(MSR_IA32_PKRS, host_pkrs);
++		vmcs_write64(HOST_IA32_PKRS, host_pkrs);
++	}
++
+ 	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
+ 	vmx_vcpu_enter_exit(vcpu, __vmx_vcpu_run_flags(vmx));
+ 
+@@ -7809,6 +7837,16 @@
+ static void vmx_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	bool pks = guest_cpuid_has(vcpu, X86_FEATURE_PKS);
++
++	if (pks) {
++		vm_entry_controls_setbit(vmx, VM_ENTRY_LOAD_PKRS);
++		vm_exit_controls_setbit(vmx, VM_EXIT_LOAD_PKRS);
++	} else {
++		vm_entry_controls_clearbit(vmx, VM_ENTRY_LOAD_PKRS);
++		vm_exit_controls_clearbit(vmx, VM_EXIT_LOAD_PKRS);
++	}
++	vmx_set_intercept_for_msr(vcpu, MSR_IA32_PKRS, MSR_TYPE_RW, !pks);
+ 
+ 	/*
+ 	 * XSAVES is effectively enabled if and only if XSAVE is also exposed
+@@ -7939,6 +7977,14 @@
+ 		kvm_cpu_cap_set(X86_FEATURE_VMX);
+ 
+ 	/* CPUID 0x7 */
++	if (enable_pks && IS_ENABLED(CONFIG_X86_64) && !nested &&
++	    enable_ept && enable_unrestricted_guest && !kvm_is_using_evmcs() &&
++	    (vmcs_config.vmentry_ctrl & VM_ENTRY_LOAD_PKRS) &&
++	    (vmcs_config.vmexit_ctrl & VM_EXIT_LOAD_PKRS))
++		kvm_cpu_cap_check_and_set(X86_FEATURE_PKS);
++	if (enable_pks && !kvm_cpu_cap_has(X86_FEATURE_PKS))
++		pr_warn("PKS unavailable: need PKS, EPT, unrestricted guest, native VMCS, both PKRS controls and nested=0\n");
++
+ 	if (kvm_mpx_supported())
+ 		kvm_cpu_cap_check_and_set(X86_FEATURE_MPX);
+ 	if (!cpu_has_vmx_invpcid())
+--- a/arch/x86/kvm/vmx/vmx.h
++++ b/arch/x86/kvm/vmx/vmx.h
+@@ -28,6 +28,12 @@
+ #define MAX_NR_USER_RETURN_MSRS	4
+ #endif
+ 
++/* Intel SDM, Vol. 3, VMCS field encodings and load controls. */
++#define GUEST_IA32_PKRS		0x2818
++#define HOST_IA32_PKRS		0x2c06
++#define VM_ENTRY_LOAD_PKRS	BIT(22)
++#define VM_EXIT_LOAD_PKRS	BIT(29)
++
+ #define MAX_NR_LOADSTORE_MSRS	8
+ 
+ struct vmx_msrs {
+@@ -354,7 +360,7 @@
+ 	struct lbr_desc lbr_desc;
+ 
+ 	/* Save desired MSR intercept (read: pass-through) state */
+-#define MAX_POSSIBLE_PASSTHROUGH_MSRS	16
++#define MAX_POSSIBLE_PASSTHROUGH_MSRS	17
+ 	struct {
+ 		DECLARE_BITMAP(read, MAX_POSSIBLE_PASSTHROUGH_MSRS);
+ 		DECLARE_BITMAP(write, MAX_POSSIBLE_PASSTHROUGH_MSRS);
+@@ -505,6 +511,7 @@
+ 	 VM_ENTRY_LOAD_IA32_EFER |					\
+ 	 VM_ENTRY_LOAD_BNDCFGS |					\
+ 	 VM_ENTRY_PT_CONCEAL_PIP |					\
++	 VM_ENTRY_LOAD_PKRS |						\
+ 	 VM_ENTRY_LOAD_IA32_RTIT_CTL)
+ 
+ #define __KVM_REQUIRED_VMX_VM_EXIT_CONTROLS				\
+@@ -527,6 +534,7 @@
+ 	       VM_EXIT_LOAD_IA32_EFER |					\
+ 	       VM_EXIT_CLEAR_BNDCFGS |					\
+ 	       VM_EXIT_PT_CONCEAL_PIP |					\
++	       VM_EXIT_LOAD_PKRS |					\
+ 	       VM_EXIT_CLEAR_IA32_RTIT_CTL)
+ 
+ #define KVM_REQUIRED_VMX_PIN_BASED_VM_EXEC_CONTROL			\

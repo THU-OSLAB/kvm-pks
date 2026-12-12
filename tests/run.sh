@@ -24,8 +24,12 @@ case $mode in
         vm+=(-cpu host,vmx=off,pks=on,enforce)
         ;;
     nested)
-        release=7.0.0-44-generic
         mods=${2:-$src/../out}
+        release=$(modinfo -F vermagic "$mods/kvm.ko" | cut -d' ' -f1)
+        case $release in
+            7.0.0-44-generic|6.6.144-0606144-generic) ;;
+            *) echo "Unsupported VM release: $release" >&2; exit 1 ;;
+        esac
         r=$out/root
         mkdir -p "$r"/{bin,proc,sys,dev}
         cp /usr/bin/busybox "$r/bin/"
