@@ -1,0 +1,19 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t devtmpfs none /dev
+mount -t proc none /proc
+mount -t sysfs none /sys
+test_modules() {
+    insmod /irqbypass.ko || return 1
+    for mode in 0 1; do
+        insmod /kvm.ko || return 1
+        insmod /kvm-intel.ko nested=0 pks="$mode" || return 1
+        caps 0 || return 1
+        sleep .2
+        rmmod kvm_intel && rmmod kvm || return 1
+    done
+    echo PKS_NESTED_GATE_PASS
+}
+test_modules
+poweroff -f
