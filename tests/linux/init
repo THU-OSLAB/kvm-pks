@@ -1,0 +1,15 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+uname -r
+faults=0
+if test -e /negative; then faults=1; fi
+if insmod /pks_guest.ko faults="$faults"; then
+    echo LINUX_PKS_GUEST_PASS
+else
+    echo LINUX_PKS_GUEST_FAIL
+fi
+poweroff -f

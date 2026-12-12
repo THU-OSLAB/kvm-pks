@@ -47,6 +47,24 @@ After all test VMs exit, unload the experimental pair and reload the distributio
 
 Tested with a Xeon 6710E, QEMU 8.2.2 and the kernel release above. TCG, the nested negative test and the hardware KVM multiboot test passed. The VMX register encodings and control definitions follow the Intel Software Developer's Manual, Volume 3, sections on protection keys, VM entry, VM exit and VMCS fields.
 
+## Two-vCPU Linux guest
+
+The Linux test uses a separate probe built for an unmodified Ubuntu `6.8.0-155-generic` guest. Install the guest image and its matching headers on the build host alongside the KVM host headers. A static BusyBox, GCC 13, cpio and gzip are also needed. The probe is packaged in a temporary initramfs and loaded inside the guest only. The runner does not change host modules.
+
+```sh
+./tests/linux-guest.sh tcg
+./tests/linux-guest.sh kvm
+./tests/linux-guest.sh kvm --faults
+```
+
+Use KVM mode with the experimental modules already active. The CPU model requires PKS. A missing feature stops the experiment instead of selecting emulation.
+
+The probe leaves key zero available for normal Linux data. It verifies three distinct supervisor PTE keys on private test pages, sets CR4.PKS and runs one callback on each virtual CPU. The two callbacks use different PKRS values and check them after each of 64 CPUID instructions. The normal mode exercises permitted reads and writes. It also measures 2048 pairs of PKRS writes and verifies restoration of CR4, PKRS and page contents. Divide `tsc_ticks` by `pairs` to obtain TSC ticks per pair, including the loop. TSC ticks are not necessarily core cycles. Emulation timings are not hardware measurements.
+
+The optional `--faults` mode additionally checks that key 1 denies reads and writes and key 3 denies writes. The probe uses Linux exception-table fixups. Stock Ubuntu 6.8 assumes that supervisor protection-key faults cannot occur and warns at `arch/x86/mm/fault.c:1132`. The runner reports that specific warning in this mode. Any other kernel warning, an oops, a missing result or a failed permission check fails the run. Use only a disposable guest for this experiment.
+
+A successful run prints `checks=0x1d` on both CPUs in normal mode or `checks=0x1f` with the additional denial checks, followed by `LINUX_PKS_GUEST_PASS`. This probe runs at CPL0 in Linux. The multiboot test separately exercises CPL2. Neither test changes the guest kernel source.
+
 ## License
 
 GPL-2.0-only. The patch modifies Linux KVM. The Ubuntu source archives are downloaded during the build and are not vendored.
